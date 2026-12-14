@@ -172,3 +172,10 @@ cython_debug/
 #hydra
 outputs/
 *.sh
+# benchmark job logs
+benchmarks/*
+scripts/*
+*.md 
+third_party/*
+docs/*
+*.sbatch

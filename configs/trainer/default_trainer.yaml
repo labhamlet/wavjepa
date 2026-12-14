@@ -7,3 +7,37 @@ compile_modules: True
 num_gpus : 2
 size : base
 average_top_k_layers : 8
+# Context packing in the student encoder/decoder (wavjepa/jepa.py, DESIGN.md C).
+use_packing: True
+pad_multiple: 32
+checkpoint_every_n_steps: 25000
+
+accumulate_grad_batches: 1
+
+warmup_steps: 100000
+ema_decay: 0.999
+ema_end_decay: 0.99999
+ema_anneal_end_step: 100000
+
+num_workers: 16
+prefetch_factor: 4
+
+# Pre-training objective (E1 ablation): jepa (the paper) | latent (arm B, data2vec-style masked encoder,
+# WavJEPA's targets, linear head) | bestrq (arm C, masked encoder, cross-entropy on frozen random-projection
+# labels of the log-mel input; needs the AudioSet log-mel statistics below).
+objective: jepa
+predictor_layers: 12
+bestrq_codebook_size: 8192
+bestrq_code_dim: 16
+bestrq_n_mels: 80
+bestrq_stats_path: configs/bestrq/audioset16k_mel80.pt
+
+
+d2v2_decoder_type: transformer
+d2v2_masks_per_clip: 4
+d2v2_decoder_dim: 384
+d2v2_decoder_groups: 16
+d2v2_decoder_kernel: 7
+d2v2_decoder_layers: 20
+d2v2_input_dropout: 0.1
+d2v2_mask_noise_std: 0.01

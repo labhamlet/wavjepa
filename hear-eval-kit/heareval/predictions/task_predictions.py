@@ -114,6 +114,24 @@ FASTER_PARAM_GRID.update(
     }
 )
 
+# "linear": a LINEAR probe (no hidden layer: nn.Linear(embedding_dim, n_classes)) with the
+# default training budget (batch 1024, up to 500 epochs, patience 20), for the streaming sweeps
+# where dozens of (model, window, chunk) points are evaluated under one identical head:
+# 3 learning rates x 1 initialisation = 3 grid points.
+LINEAR_PARAM_GRID = copy.deepcopy(PARAM_GRID)
+LINEAR_PARAM_GRID.update(
+    {
+        "hidden_layers": [0],
+        "hidden_dim": [1024],  # unused with 0 hidden layers; one value avoids duplicate points
+        "lr": [3.2e-3, 1e-3, 3.2e-4],
+        "initialization": [torch.nn.init.xavier_uniform_],
+        "patience": [20],
+        "max_epochs": [500],
+        "batch_size": [1024],
+        "check_val_every_n_epoch": [3],
+    }
+)
+
 # These are good for dcase, change for other event-based secret tasks
 EVENT_POSTPROCESSING_GRID = {
     "median_filter_ms": [250],
@@ -139,12 +157,42 @@ class OneHotToCrossEntropyLoss(pl.LightningModule):
         return self.loss(y_hat, y)
 
 
+class LayerWeightedSum(torch.nn.Module):
+    """SUPERB-style learnable weighted sum over the L encoder blocks stored concatenated in the embedding
+    (..., L * d) -> (..., d). Softmax weights, initialised uniform, trained jointly with the head, so the
+    layer choice is learned per task instead of picked by hand. Enabled with HEAR_LAYER_SUM=<L>."""
+
+    def __init__(self, n_layers: int, nfeatures: int):
+        super().__init__()
+        assert nfeatures % n_layers == 0, f"embedding dim {nfeatures} is not {n_layers} stacked layers"
+        self.n_layers, self.d = n_layers, nfeatures // n_layers
+        self.logits = torch.nn.Parameter(torch.zeros(n_layers))
+
+    @property
+    def weights(self) -> torch.Tensor:
+        return torch.softmax(self.logits, dim=0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.view(*x.shape[:-1], self.n_layers, self.d)
+        return (x * self.weights.view(*([1] * (x.dim() - 2)), self.n_layers, 1)).sum(dim=-2)
+
+
+def layer_sum_n() -> int:
+    """0 = off (the default protocol); otherwise the number of stacked layers in the embedding."""
+    import os
+    return int(os.environ.get("HEAR_LAYER_SUM", 0) or 0)
+
+
 class FullyConnectedPrediction(torch.nn.Module):
     def __init__(self, nfeatures: int, nlabels: int, prediction_type: str, conf: Dict):
         super().__init__()
 
         hidden_modules: List[torch.nn.Module] = []
         curdim = nfeatures
+        self.layer_sum: torch.nn.Module = torch.nn.Identity()
+        if layer_sum_n():
+            self.layer_sum = LayerWeightedSum(layer_sum_n(), nfeatures)
+            curdim = self.layer_sum.d
         # Honestly, we don't really know what activation preceded
         # us for the final embedding.
         last_activation = "linear"
@@ -184,6 +232,7 @@ class FullyConnectedPrediction(torch.nn.Module):
             raise ValueError(f"Unknown prediction_type {prediction_type}")
 
     def forward_logit(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.layer_sum(x)
         x = self.hidden(x)
         x = self.projection(x)
         return x
@@ -325,6 +374,15 @@ class AbstractPredictionModel(pl.LightningModule):
         return flat_outputs
 
     def configure_optimizers(self):
+        if layer_sum_n():
+            # SUPERB-style: the few layer-weight logits get a much higher lr than the head, otherwise the softmax
+            # never leaves uniform within the early-stopped run and the "learned" sum is just the mean of the blocks.
+            import os
+            mult = float(os.environ.get("HEAR_LAYER_SUM_LR_MULT", 100))
+            logits = [p for n, p in self.named_parameters() if n.endswith("layer_sum.logits")]
+            rest = [p for n, p in self.named_parameters() if not n.endswith("layer_sum.logits")]
+            return self.hparams.optim([{"params": rest}, {"params": logits, "lr": self.hparams.lr * mult}],
+                                      lr=self.hparams.lr)
         optimizer = self.hparams.optim(self.parameters(), lr=self.hparams.lr)
         return optimizer
 
@@ -1295,7 +1353,13 @@ def task_predictions(
     # results on 4 multi-worker jobs I ran, probably because our
     # dataloader doesn't do any augmentation or use randomness.
     if deterministic:
-        seed_everything(42, workers=False)
+        import os
+
+        # HEAR_SEED re-seeds the probe (grid search + final training) for repeated evaluations of the same
+        # embeddings; 42 is the kit's original value, so unset = unchanged behaviour.
+        seed = int(os.environ.get("HEAR_SEED", 42))
+        logger.info(f"seed_everything({seed})")
+        seed_everything(seed, workers=False)
 
     metadata = json.load(embedding_path.joinpath("task_metadata.json").open())
     label_vocab, nlabels = label_vocab_nlabels(embedding_path)
@@ -1322,9 +1386,15 @@ def task_predictions(
         final_grid = copy.copy(FAST_PARAM_GRID)
     elif grid == "faster":
         final_grid = copy.copy(FASTER_PARAM_GRID)
+    elif grid == "linear":
+        final_grid = copy.copy(LINEAR_PARAM_GRID)
+        # DCASE 2016 task 2 (timestamp task, ~100 frames/s for WavJEPA): the 500-epoch budget
+        # is prohibitive, so the linear probe always uses the "fast" epoch budget there.
+        if metadata["task_name"] == "dcase2016_task2":
+            final_grid["max_epochs"] = list(FAST_PARAM_GRID["max_epochs"])
     else:
         raise ValueError(
-            f"Unknown grid type: {grid}. Please select default, fast, or faster"
+            f"Unknown grid type: {grid}. Please select default, fast, faster, or linear"
         )
 
     # Update with task specific grid parameters
@@ -1431,6 +1501,16 @@ def task_predictions(
 
     # Make sure we have a test score for each fold
     assert len(test_results) == len(data_splits)
+
+    # Learned layer weights (HEAR_LAYER_SUM): one softmax vector per fold, read back from the best checkpoint.
+    # Kept in a separate file so the score aggregation below stays untouched.
+    if layer_sum_n():
+        layer_weights = {}
+        for i, split in enumerate(data_splits):
+            sd = torch.load(split_grid_points[i].model_path, map_location="cpu")["state_dict"]
+            layer_weights["|".join(split["test"])] = torch.softmax(
+                sd["predictor.layer_sum.logits"], dim=0).tolist()
+        open(embedding_path.joinpath("layer_weights.json"), "wt").write(json.dumps(layer_weights, indent=2))
 
     # Aggregate scores over folds
     if len(test_results) > 1:
