@@ -6,10 +6,6 @@ import soundfile as sf
 import torch
 import torch.nn.functional as F
 
-# ---------------------------------------------------------------------------
-# Native-rate loader helpers (DESIGN.md section A). These are pure functions so
-# they can run inside DataLoader workers without touching the data module.
-# ---------------------------------------------------------------------------
 
 #: Extensions handed to ``soundfile`` (libsndfile) when decoding raw shard bytes.
 NATIVE_AUDIO_EXTENSIONS: tuple[str, ...] = ("flac", "wav", "ogg")
