@@ -7,7 +7,7 @@ compile_modules: True
 num_gpus : 2
 size : base
 average_top_k_layers : 8
-# Context packing in the student encoder/decoder (wavjepa/jepa.py, DESIGN.md C).
+# Context packing in the student encoder/decoder
 use_packing: True
 pad_multiple: 32
 checkpoint_every_n_steps: 25000
