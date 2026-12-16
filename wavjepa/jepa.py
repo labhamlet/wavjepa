@@ -1136,9 +1136,6 @@ class JEPA(pl.LightningModule):
 
         return contextual_features
 
-    # ------------------------------------------------------------------ #
-    # Packed path (DESIGN.md section C)
-    # ------------------------------------------------------------------ #
     def _encoder_core(self, x_packed: torch.Tensor, pad: torch.Tensor) -> torch.Tensor:
         """Student encoder on a packed batch; compiled with ``dynamic=True`` when enabled."""
         if self.use_gradient_checkpointing and self.training:
